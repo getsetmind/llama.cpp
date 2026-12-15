@@ -685,7 +685,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
     // one matmul over all hc*n_tokens rows: a 3D input runs as n_tokens matmuls of hc columns each
     ggml_tensor * eh_in  = ggml_concat(ctx0, e_norm, h_norm, 0); // [2*n_embd, hc, n_tokens]
-    ggml_tensor * res_hc = build_lora_mm(layer.nextn.eh_proj, ggml_reshape_2d(ctx0, eh_in, 2*n_embd, hc*n_tokens), layer.nextn.eh_proj_s);
+    ggml_tensor * res_hc = build_lora_mm(layer.nextn.eh_proj, ggml_reshape_2d(ctx0, eh_in, 2*n_embd, hc*n_tokens));
     res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, n_tokens);
     cb(res_hc, "mtp_eh_proj", il);
 
@@ -718,14 +718,12 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     res->t_embd = cur;
 
     ggml_tensor * output_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
-    ggml_tensor * output_s = layer.nextn.shared_head_head ? layer.nextn.shared_head_head_s : model.output_s;
     if (output_w == nullptr) {
         const llama_model & target = qwen4exp_shared_model(cparams, model, "output.weight");
         output_w = target.output ? target.output : target.tok_embd;
-        output_s = target.output_s;
         GGML_ASSERT(output_w);
     }
-    cur = build_lora_mm(output_w, cur, output_s);
+    cur = build_lora_mm(output_w, cur);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
