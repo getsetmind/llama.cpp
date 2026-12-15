@@ -5,6 +5,7 @@
 
 #include "../ggml/src/ggml-backend-impl.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -348,23 +349,66 @@ static bool test_tensor_n_mixed_buft(ggml_backend_buffer_type_t buft) {
     return true;
 }
 
+// verify buffer-type metadata queries and planner allocation before device init
+static bool test_buft_queries_and_alloc(ggml_backend_buffer_type_t buft) {
+    const size_t align = ggml_backend_buft_get_alignment(buft);
+    if (align == 0 || (align & (align - 1)) != 0) {
+        return false;
+    }
+
+    const size_t max_size = ggml_backend_buft_get_max_size(buft);
+    if (max_size == 0) {
+        return false;
+    }
+
+    ggml_init_params params = {};
+    params.mem_size = ggml_tensor_overhead()*4;
+    params.no_alloc = true;
+
+    ggml_context_ptr ctx(ggml_init(params));
+    if (!ctx) {
+        return false;
+    }
+
+    ggml_tensor * tensors[] = {
+        ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 64),
+        ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, 64, 64),
+        ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q4_0, 64, 64),
+    };
+    for (const ggml_tensor * t : tensors) {
+        if (ggml_backend_buft_get_alloc_size(buft, t) < ggml_nbytes(t)) {
+            return false;
+        }
+    }
+
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
+    if (!buf || ggml_backend_buffer_get_size(buf.get()) == 0) {
+        return false;
+    }
+
+    return true;
+}
+
 // unified test set run on a single buffer type
 static bool test_buft(ggml_backend_buffer_type_t buft) {
-    return test_tensor_n(buft) && test_tensor_n_mixed_buft(buft);
+    return test_buft_queries_and_alloc(buft) && test_tensor_n(buft) && test_tensor_n_mixed_buft(buft);
 }
 
 //
 // Mock buffer type
 //
 // Ad-hoc host-backed buffer type used to exercise the dispatch logic in
-// ggml_backend_tensor_{set,get,copy}_n without relying on real backend hooks.
+// ggml_backend_tensor_{set,get,copy}_n and ggml_backend_tensor_memset
+// without relying on real backend hooks.
 //
 
 struct mock_config {
+    bool memset;
     bool set_n;
     bool get_n;
     bool cpy_n;
     bool cpy_n_result;
+    int  set_calls;
     int  set_n_calls;
     int  get_n_calls;
     int  cpy_n_calls;
@@ -373,10 +417,12 @@ struct mock_config {
 static mock_config g_mock = {};
 
 static void mock_config_reset(bool set_n, bool get_n, bool cpy_n, bool cpy_n_result) {
+    g_mock.memset = true;
     g_mock.set_n = set_n;
     g_mock.get_n = get_n;
     g_mock.cpy_n = cpy_n;
     g_mock.cpy_n_result = cpy_n_result;
+    g_mock.set_calls = 0;
     g_mock.set_n_calls = 0;
     g_mock.get_n_calls = 0;
     g_mock.cpy_n_calls = 0;
@@ -397,6 +443,7 @@ static void mock_buffer_memset_tensor(ggml_backend_buffer_t buffer, struct ggml_
 }
 
 static void mock_buffer_set_tensor(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    g_mock.set_calls++;
     memcpy((char *) tensor->data + offset, data, size);
 
     GGML_UNUSED(buffer);
@@ -466,7 +513,7 @@ static ggml_backend_buffer_t mock_buft_alloc_buffer(ggml_backend_buffer_type_t b
         /* .free_buffer     = */ mock_buffer_free_buffer,
         /* .get_base        = */ mock_buffer_get_base,
         /* .init_tensor     = */ NULL,
-        /* .memset_tensor   = */ mock_buffer_memset_tensor,
+        /* .memset_tensor   = */ NULL,
         /* .set_tensor      = */ mock_buffer_set_tensor,
         /* .get_tensor      = */ mock_buffer_get_tensor,
         /* .set_tensor_2d   = */ NULL,
@@ -478,6 +525,7 @@ static ggml_backend_buffer_t mock_buft_alloc_buffer(ggml_backend_buffer_type_t b
         /* .get_tensor_n    = */ NULL,
         /* .cpy_tensor_n    = */ NULL,
     };
+    if (g_mock.memset) iface.memset_tensor = mock_buffer_memset_tensor;
     if (g_mock.set_n) iface.set_tensor_n = mock_buffer_set_tensor_n;
     if (g_mock.get_n) iface.get_tensor_n = mock_buffer_get_tensor_n;
     if (g_mock.cpy_n) iface.cpy_tensor_n = mock_buffer_cpy_tensor_n;
@@ -486,7 +534,7 @@ static ggml_backend_buffer_t mock_buft_alloc_buffer(ggml_backend_buffer_type_t b
 }
 
 static size_t mock_buft_get_alignment(ggml_backend_buffer_type_t buft) {
-    return 32;
+    return alignof(std::max_align_t);
 
     GGML_UNUSED(buft);
 }
@@ -665,13 +713,67 @@ static bool test_mock_grouping() {
     return true;
 }
 
+// verify that memset routes to memset_tensor when the buffer has it and to set_tensor otherwise
+static bool test_mock_memset(bool with_hook) {
+    mock_config_reset(false, false, false, true);
+    g_mock.memset = with_hook;
+
+    ggml_init_params params = {};
+    params.mem_size = ggml_tensor_overhead();
+    params.no_alloc = true;
+
+    ggml_context_ptr ctx(ggml_init(params));
+    if (!ctx) {
+        return false;
+    }
+
+    // the fallback writes in chunks of this size, see ggml_backend_tensor_memset
+    const size_t chunk_size = 1024*1024;
+    const int n_chunks = 2;
+
+    std::vector<ggml_tensor *> tensors;
+    ggml_backend_buffer_ptr buf = alloc_tensors(ctx.get(), mock_buft(), { n_chunks*chunk_size/sizeof(float) }, tensors);
+    if (!buf) {
+        return false;
+    }
+
+    const size_t n_bytes = ggml_nbytes(tensors[0]);
+
+    // leaves untouched bytes at both ends
+    const size_t offset  = 3;
+    const size_t size    = n_bytes - 2*offset;
+
+    std::vector<uint8_t> expected(n_bytes, 0), out(n_bytes, 0);
+    memset(expected.data() + offset, 0xA5, size);
+
+    ggml_backend_tensor_set(tensors[0], out.data(), 0, n_bytes);
+
+    g_mock.set_calls = 0;
+    ggml_backend_tensor_memset(tensors[0], 0xA5, offset, size);
+    ggml_backend_tensor_get(tensors[0], out.data(), 0, n_bytes);
+
+    if (out != expected) {
+        return false;
+    }
+
+    // the hook writes without set_tensor, the fallback with one set_tensor call per chunk
+    const int expected_calls = with_hook ? 0 : n_chunks;
+    if (g_mock.set_calls != expected_calls) {
+        return false;
+    }
+
+    return true;
+}
+
 static bool test_mock() {
     return
         test_mock_set_get_n(true)  &&
         test_mock_set_get_n(false) &&
         test_mock_copy_n(true)     &&
         test_mock_copy_n(false)    &&
-        test_mock_grouping();
+        test_mock_grouping()       &&
+        test_mock_memset(true)     &&
+        test_mock_memset(false);
 }
 
 int main() {

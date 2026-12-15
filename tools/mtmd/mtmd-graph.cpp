@@ -591,7 +591,7 @@ ggml_tensor * mtmd_graph::build_attn(
         cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, 0.0f, 0.0f);
         ggml_prec_set_acc(cur, GGML_PREC_F32);
         if (sinks != nullptr) {
-            ggml_flash_attn_ext_add_sinks(cur, sinks);
+            ggml_flash_attn_ext_set_sinks(cur, sinks);
         }
 
         cur = ggml_reshape_2d(ctx0, cur, cur->ne[0]*cur->ne[1], cur->ne[2]*cur->ne[3]);
@@ -911,6 +911,10 @@ std::unique_ptr<mtmd_graph> mtmd_get_graph_builder(mtmd_subcontext * ctx, const 
             {
                 builder = std::make_unique<mtmd_graph_hunyuanvl>(ctx, img);
             } break;
+        case PROJECTOR_TYPE_HY_V4_FLASH:
+            {
+                builder = std::make_unique<mtmd_graph_hy_v4>(ctx, img);
+            } break;
         case PROJECTOR_TYPE_MLP:
         case PROJECTOR_TYPE_MLP_NORM:
         case PROJECTOR_TYPE_LDP:
@@ -957,6 +961,10 @@ std::unique_ptr<mtmd_graph> mtmd_get_graph_builder(mtmd_subcontext * ctx, const 
             {
                 builder = std::make_unique<mtmd_graph_qwen3a>(ctx, img);
             } break;
+        case PROJECTOR_TYPE_FISH_RT_A:
+            {
+                builder = std::make_unique<mtmd_graph_fish_rt_a>(ctx, img);
+            } break;
         case PROJECTOR_TYPE_MIMO_AUDIO:
             {
                 builder = std::make_unique<mtmd_graph_mimo_audio>(ctx, img);
@@ -980,6 +988,10 @@ std::unique_ptr<mtmd_graph> mtmd_get_graph_builder(mtmd_subcontext * ctx, const 
         case PROJECTOR_TYPE_VOXCPM2_SPKENC:
             {
                 builder = std::make_unique<mtmd_graph_voxcpm2_spkenc>(ctx, img);
+            } break;
+        case PROJECTOR_TYPE_REVERB_SPKENC:
+            {
+                builder = std::make_unique<mtmd_graph_reverb_spkenc>(ctx, img);
             } break;
         case PROJECTOR_TYPE_POCKETTTS_GEN:
             {
@@ -1078,6 +1090,21 @@ std::unique_ptr<mtmd_graph> mtmd_get_graph_builder(mtmd_subcontext * ctx, const 
                 const float cfg_scale = params && params->cfg_scale > 0.0f ? params->cfg_scale : g::cfg_default;
                 builder = std::make_unique<mtmd_graph_voxcpm2_gen>(ctx, img, gen_process, n_rows, audio_row, n_steps, cfg_scale);
             } break;
+        case PROJECTOR_TYPE_REVERB_GEN:
+            {
+                using g = mtmd_graph_reverb_gen;
+                const auto gen_process = params ? params->gen_process : MTMD_SUBCTX_GEN_PROCESS_LATENT_IN;
+                int n_rows = 1;
+                if (gen_process == MTMD_SUBCTX_GEN_PROCESS_LATENT_OUT && params->feats) {
+                    const size_t n_col = (size_t) ctx->model.reverb.code_head->ne[0];
+                    GGML_ASSERT(!params->feats->empty() && params->feats->size() % n_col == 0);
+                    n_rows = (int) (params->feats->size() / n_col);
+                } else if (params && params->codes) {
+                    GGML_ASSERT(!params->codes->empty() && params->codes->size() % g::n_codebooks == 0);
+                    n_rows = (int) (params->codes->size() / g::n_codebooks);
+                }
+                builder = std::make_unique<mtmd_graph_reverb_gen>(ctx, img, gen_process, n_rows);
+            } break;
         case PROJECTOR_TYPE_YUE2_GEN:
             {
                 const auto gen_process = params ? params->gen_process : MTMD_SUBCTX_GEN_PROCESS_LATENT_IN;
@@ -1166,6 +1193,10 @@ std::unique_ptr<mtmd_graph> mtmd_get_graph_builder(mtmd_subcontext * ctx, const 
         case PROJECTOR_TYPE_PARAKEET:
             {
                 builder = std::make_unique<mtmd_graph_parakeet>(ctx, img);
+            } break;
+        case PROJECTOR_TYPE_COHERE_ASR_V2:
+            {
+                builder = std::make_unique<mtmd_graph_cohere_asr_v2>(ctx, img);
             } break;
         case PROJECTOR_TYPE_NEMOTRON_TRANSCRIBE:
             {
