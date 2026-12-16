@@ -4405,14 +4405,15 @@ private:
                             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
                             n_swa > 0);
 
+                    bool has_mtmd = false;
+
                     // TODO: do the same for all models, then remove process_mtmd_chunk()
-                    if (use_mixed_batch() && !slot.can_split() && input_tokens.has_mtmd) {
+                    if (input_tokens.has_mtmd && ((use_mixed_batch() && !slot.can_split()) || can_add_prompt_mixed(slot, n_batch))) {
                         if (!add_prompt_mixed(slot)) {
                             return;
                         }
+                        has_mtmd = !use_mixed_batch();
                     }
-
-                    bool has_mtmd = false;
 
                     // check if we should process the mtmd chunk
                     while (true) {
@@ -4606,6 +4607,23 @@ private:
         return !llama_get_memory(ctx_tgt) || !llama_get_causal_attn(ctx_tgt);
     }
 
+    bool can_add_prompt_mixed(const server_slot & slot, int32_t n_batch) const {
+        if (!params_base.mmproj_mixed_batch) {
+            return false;
+        }
+        const auto & input_tokens = slot.task->tokens;
+        const int32_t n_rest = slot.task->n_tokens() - slot.prompt.n_tokens();
+        if (n_rest <= 0 || batch.size() + n_rest > n_batch) {
+            return false;
+        }
+        for (int32_t i = slot.prompt.n_tokens(); i < slot.task->n_tokens(); i++) {
+            if (input_tokens[i] == LLAMA_TOKEN_NULL) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // add the rest of the prompt to the batch, the mtmd chunks are added as embeddings next to the text tokens
     // the caller makes sure that it fits in the batch
     // returns false on error, the slot is then released
@@ -4677,7 +4695,7 @@ private:
 
         // TODO @ngxson : dft model may have different n_embd than the tgt model, so we check & reject if that's the case
         // this case is not currently used by any models, but may need to be supported in the future
-        if (spec && batch.has_embd()) {
+        if (spec && model_dft && batch.has_embd()) {
             if (llama_model_n_embd_inp(model_dft) != llama_model_n_embd_inp(model_tgt)) {
                 SRV_ERR("%s", "unsupported batch.has_embd + spec case\n");
                 throw std::runtime_error("unsupported batch.has_embd + spec case");
