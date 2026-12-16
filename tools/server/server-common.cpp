@@ -1081,8 +1081,16 @@ static void load_mtmd_bitmaps(
         const mtmd_helper_init_opt & init_opt,
         bool is_placeholder,
         mtmd::bitmaps & bitmaps,
-        std::vector<mtmd_helper::video_ptr> & videos) {
-    for (auto & file : files) {
+        std::vector<mtmd_helper::video_ptr> & videos,
+        const std::vector<server_media_ref> & refs) {
+    for (size_t i = 0; i < files.size(); i++) {
+        if (i < refs.size() && !refs[i].id.empty()) {
+            mtmd_bitmap * ref = mtmd_bitmap_init(refs[i].nx, refs[i].ny, nullptr);
+            mtmd_bitmap_set_id(ref, refs[i].id.c_str());
+            bitmaps.entries.emplace_back(ref);
+            continue;
+        }
+        const auto & file = files[i];
         auto out = mtmd_helper_bitmap_init_from_buf(mctx, file.data(), file.size(), is_placeholder, init_opt);
         if (!out.bitmap) {
             throw std::runtime_error("Failed to load image or audio file");
@@ -1099,11 +1107,12 @@ server_tokens process_mtmd_prompt(
         const std::string & prompt,
         const std::vector<raw_buffer> & files,
         const mtmd_helper_init_opt & init_opt,
-        bool is_placeholder) {
+        bool is_placeholder,
+        const std::vector<server_media_ref> & refs) {
     // these will be freed upon going out of scope
     mtmd::bitmaps bitmaps;
     std::vector<mtmd_helper::video_ptr> videos;
-    load_mtmd_bitmaps(mctx, files, init_opt, is_placeholder, bitmaps, videos);
+    load_mtmd_bitmaps(mctx, files, init_opt, is_placeholder, bitmaps, videos, refs);
     // process prompt
     std::vector<server_tokens> inputs;
     // multimodal
@@ -1188,7 +1197,7 @@ server_tokens tokenize_chat_prompt(
     // these will be freed upon going out of scope
     mtmd::bitmaps bitmaps;
     std::vector<mtmd_helper::video_ptr> videos;
-    load_mtmd_bitmaps(mctx, files, init_opt, is_placeholder, bitmaps, videos);
+    load_mtmd_bitmaps(mctx, files, init_opt, is_placeholder, bitmaps, videos, {});
 
     std::vector<mtmd_input_text> texts(segs.size());
     std::vector<mtmd_input_part> parts(segs.size());
@@ -1240,10 +1249,21 @@ server_tokens tokenize_input_subprompt(const llama_vocab * vocab, mtmd_context *
 
             // JSON object with prompt and multimodal key.
             std::vector<raw_buffer> files;
+            std::vector<server_media_ref> refs;
             for (const auto & entry : json_prompt.at(JSON_MTMD_DATA_KEY)) {
-                files.push_back(base64_decode(entry));
+                if (entry.is_object()) {
+                    const std::string id = entry.at("id");
+                    if (id.empty()) {
+                        throw std::invalid_argument("a cached media reference needs an id");
+                    }
+                    refs.resize(files.size());
+                    refs.push_back({ id, entry.at("width").get<uint32_t>(), entry.at("height").get<uint32_t>() });
+                    files.emplace_back();
+                } else {
+                    files.push_back(base64_decode(entry));
+                }
             }
-            return process_mtmd_prompt(mctx, json_prompt.at(JSON_STRING_PROMPT_KEY), files, init_opt);
+            return process_mtmd_prompt(mctx, json_prompt.at(JSON_STRING_PROMPT_KEY), files, init_opt, false, refs);
         } else {
             // Not multimodal, but contains a subobject.
             llama_tokens tmp = tokenize_mixed(vocab, json_prompt.at(JSON_STRING_PROMPT_KEY), add_special, parse_special);

@@ -316,14 +316,23 @@ void handle_media(
         const std::string & media_path,
         bool allow_private_urls = false);
 
+// an image that is already in the slot cache, referenced by the sha256 of its file instead of its data
+struct server_media_ref {
+    std::string id;
+    uint32_t    nx = 0;
+    uint32_t    ny = 0;
+};
+
 // process mtmd prompt, return the server_tokens containing both text tokens and media chunks
 // if is_placeholder is true, the media chunk will be treated as placeholder for counting tokens; the output tokens are not usable for actual inference (e.g. for submitting a task to server_queue)
+// a file with a non-empty refs[i].id is such a placeholder; encoding it fails when it is not cached
 server_tokens process_mtmd_prompt(
                                         mtmd_context * mctx,
                                         const std::string & prompt,
                                         const std::vector<raw_buffer> & files,
                                          const mtmd_helper_init_opt & init_opt,
-                                          bool is_placeholder = false);
+                                          bool is_placeholder = false,
+                                        const std::vector<server_media_ref> & refs = {});
 
 // decode one media url (http/file/data-uri) into out_files; throws on failure
 void handle_media(std::vector<raw_buffer> & out_files, const std::string & url, const std::string & media_path, bool allow_private_urls);
