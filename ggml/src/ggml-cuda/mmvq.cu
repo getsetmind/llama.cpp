@@ -772,8 +772,8 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
 }
 
 // The type of dst is a runtime value: as a template parameter it would double the number of compiled kernels.
-template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false, bool shared_iq2s = false>
-__launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id(), small_k, halve_iters)*ggml_cuda_get_physical_warp_size(), 1)
+template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false, bool shared_iq2s = false, bool turing_q8_four_rows = false, int single_tile = 0, bool hc_tile = false>
+__launch_bounds__((hc_tile ? 2 : turing_q8_four_rows ? 4 : calc_nwarps(type, ncols_dst, get_device_table_id(), small_k, halve_iters))*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, void * dst_ptr,
         const ggml_type type_dst, const uint32_t ncols_x, const uint32_t nrows_dst, const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_col_y,
@@ -790,8 +790,8 @@ static __global__ void mul_mat_vec_q(
     constexpr int qi  = ggml_cuda_type_traits<type>::qi;
     constexpr int vdr = get_vdr_mmvq(type);
     constexpr mmvq_parameter_table_id table_id = get_device_table_id();
-    constexpr int nwarps = calc_nwarps(type, ncols_dst, table_id, small_k, halve_iters);
-    constexpr int rows_per_cuda_block = calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
+    constexpr int nwarps = hc_tile ? 2 : turing_q8_four_rows ? 4 : calc_nwarps(type, ncols_dst, table_id, small_k, halve_iters);
+    constexpr int rows_per_cuda_block = hc_tile ? 2 : single_tile == 48 ? 8 : turing_q8_four_rows ? 4 : calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
 
     constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
@@ -1298,40 +1298,50 @@ static void mul_mat_vec_q_moe_launch(
         const uint32_t ncols_dst, const uint32_t ids_stride,
         const int warp_size, const int nchannels_dst, cudaStream_t stream) {
 
-    constexpr int rows_per_block = 2; // 2 gives best perf based on tuning
-    const int64_t nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
-    const dim3 block_nums(nblocks_rows, nchannels_dst + (fusion.shared_up != nullptr));
-    const dim3 block_dims(warp_size, ncols_dst);
-    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
+    const auto launch_layout = [&](auto layout) {
+        constexpr int rows_per_block = decltype(layout)::value;
+        const int64_t nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
+        const dim3 block_nums(nblocks_rows, nchannels_dst + (fusion.shared_up != nullptr));
+        const dim3 block_dims(warp_size, ncols_dst);
+        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
 
-    const bool has_fusion = mmvq_has_fusion(fusion);
+        const bool has_fusion = mmvq_has_fusion(fusion);
 
-    const auto launch = [&](auto kernel, auto * dst_d) {
-        ggml_cuda_kernel_launch(kernel, launch_params,
-            vx, vy, ids, fusion, dst_d, ncols_x, nchannels_y, nrows_x,
-            stride_row_x, stride_col_y, stride_col_dst,
-            stride_channel_x, stride_channel_y, stride_channel_dst,
-            ncols_dst, ids_stride);
+        const auto launch = [&](auto kernel, auto * dst_d) {
+            ggml_cuda_kernel_launch(kernel, launch_params,
+                vx, vy, ids, fusion, dst_d, ncols_x, nchannels_y, nrows_x,
+                stride_row_x, stride_col_y, stride_col_dst,
+                stride_channel_x, stride_channel_y, stride_channel_dst,
+                ncols_dst, ids_stride);
+        };
+
+        switch (type_dst) {
+            case GGML_TYPE_F32:
+                if (has_fusion) {
+                    launch(mul_mat_vec_q_moe<type, rows_per_block, true,  GGML_TYPE_F32>, (float *) dst);
+                } else {
+                    launch(mul_mat_vec_q_moe<type, rows_per_block, false, GGML_TYPE_F32>, (float *) dst);
+                }
+                break;
+            case GGML_TYPE_BF16:
+                if (has_fusion) {
+                    launch(mul_mat_vec_q_moe<type, rows_per_block, true,  GGML_TYPE_BF16>, (nv_bfloat16 *) dst);
+                } else {
+                    launch(mul_mat_vec_q_moe<type, rows_per_block, false, GGML_TYPE_BF16>, (nv_bfloat16 *) dst);
+                }
+                break;
+            default:
+                GGML_ABORT("fatal error");
+        }
     };
-
-    switch (type_dst) {
-        case GGML_TYPE_F32:
-            if (has_fusion) {
-                launch(mul_mat_vec_q_moe<type, rows_per_block, true,  GGML_TYPE_F32>, (float *) dst);
-            } else {
-                launch(mul_mat_vec_q_moe<type, rows_per_block, false, GGML_TYPE_F32>, (float *) dst);
-            }
-            break;
-        case GGML_TYPE_BF16:
-            if (has_fusion) {
-                launch(mul_mat_vec_q_moe<type, rows_per_block, true,  GGML_TYPE_BF16>, (nv_bfloat16 *) dst);
-            } else {
-                launch(mul_mat_vec_q_moe<type, rows_per_block, false, GGML_TYPE_BF16>, (nv_bfloat16 *) dst);
-            }
-            break;
-        default:
-            GGML_ABORT("fatal error");
+    if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K) {
+        if (ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_TURING &&
+                (ncols_dst == 2 || ncols_dst == 3) && !fusion.shared_up && nrows_x % 4 == 0) {
+            launch_layout(std::integral_constant<int, 4>{});
+            return;
+        }
     }
+    launch_layout(std::integral_constant<int, 2>{});
 }
 
 template <ggml_type type>
@@ -1443,8 +1453,14 @@ static void mul_mat_vec_q_switch_ncols_dst(
     const bool small_k     = ncols_dst == 1 && should_use_small_k(1);
     const bool halve_iters = ncols_dst == 1 && can_halve_iters && !small_k && should_halve_iters();
 
-    const int nwarps = calc_nwarps(type, ncols_dst, table_id, small_k, halve_iters);
-    const int rpb    = calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
+    // The last tile must be full because the kernel checks row bounds only at writeback.
+    const bool turing_q8_four_rows = type == GGML_TYPE_Q8_0 && cc == GGML_CUDA_CC_TURING &&
+        !has_ids && !has_fusion && (ncols_dst == 2 || ncols_dst == 3) && nrows_x % 4 == 0 && nrows_dst >= nrows_x;
+    const bool use_head = type == GGML_TYPE_Q8_0 && cc == GGML_CUDA_CC_TURING && !has_ids && !has_fusion &&
+        ncols_dst == 1 && ncols_x == 2048 && nrows_x == 248320 && nrows_dst >= nrows_x;
+    const bool use_hc = turing_q8_four_rows && ncols_x == 256 && nrows_x == 8192;
+    const int nwarps = use_hc ? 2 : turing_q8_four_rows || use_head ? 4 : calc_nwarps(type, ncols_dst, table_id, small_k, halve_iters);
+    const int rpb    = use_hc ? 2 : use_head ? 8 : turing_q8_four_rows ? 4 : calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
     const bool shared_expert = ncols_dst == 1 && fusion.shared_up != nullptr;
     const dim3 block_nums((int64_t(nrows_x) + rpb - 1) / rpb, nchannels_dst + shared_expert, nsamples_dst);
     const dim3 block_dims(warp_size, nwarps);
@@ -1458,6 +1474,9 @@ static void mul_mat_vec_q_switch_ncols_dst(
     };
 
     if (ncols_dst == 1) {
+        if constexpr (type == GGML_TYPE_Q8_0) {
+            if (use_head) { launch(mul_mat_vec_q<type, 1, false, false, false, false, false, 48>); return; }
+        }
         const auto launch_single = [&](auto fusion_tag) {
             constexpr bool fused = decltype(fusion_tag)::value;
             if (small_k) {
@@ -1484,6 +1503,22 @@ static void mul_mat_vec_q_switch_ncols_dst(
             launch_single(std::false_type{});
         }
         return;
+    }
+
+    if constexpr (type == GGML_TYPE_Q8_0) {
+        if (use_hc) {
+            if (ncols_dst == 2) { launch(mul_mat_vec_q<type, 2, false, false, false, false, false, 0, true>); }
+            else                { launch(mul_mat_vec_q<type, 3, false, false, false, false, false, 0, true>); }
+            return;
+        }
+        if (turing_q8_four_rows) {
+            if (ncols_dst == 2) {
+                launch(mul_mat_vec_q<type, 2, false, false, false, false, true>);
+            } else {
+                launch(mul_mat_vec_q<type, 3, false, false, false, false, true>);
+            }
+            return;
+        }
     }
 
     switch (ncols_dst) {
