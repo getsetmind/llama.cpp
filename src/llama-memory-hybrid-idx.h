@@ -42,7 +42,10 @@ public:
                             /* the indexer cache exists only if this is given */
     const layer_filter_cb & filter_idx,
                      bool   keep_recurrent_on_device = false,
-                     bool   cache_qsa_indexer = false);
+                     bool   cache_qsa_indexer = false,
+                            /* K/V of the sparse attention layers in a mapped file in this dir */
+               const char * attn_mmap_dir = nullptr,
+    const layer_filter_cb & filter_attn_mmap = nullptr);
 
     // Defined out of line because kpool_layout is incomplete here.
     ~llama_memory_hybrid_idx();

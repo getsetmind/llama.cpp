@@ -456,8 +456,8 @@ llama_vocab_bpe_pre llama_vocab_get_bpe_pre(enum llama_vocab_pre_type type) {
                 plus(space) + eol(),
                 // [<cjk and other scripts>]+
                 plus(ranges("一-龥ࠀ-一가-퟿")),
-                // \p{N}+
-                num_run,
+                // \p{N}
+                num1,
             };
             break;
         case LLAMA_VOCAB_PRE_TYPE_DEEPSEEK3_LLM:
@@ -492,8 +492,8 @@ llama_vocab_bpe_pre llama_vocab_get_bpe_pre(enum llama_vocab_pre_type type) {
         case LLAMA_VOCAB_PRE_TYPE_YOUTU:
             res.regexes = {
                 llama_vocab_regex(
-                    // [<hangul>]+
-                    plus(ranges("가-힣ㄱ-ㆎ"))
+                    // \p{Hangul}+
+                    plus(ranges("ᄀ-ᇿ\u302E-\u302Fㄱ-ㆎ㈀-㈞㉠-㉾ꥠ-ꥼ가-힣ힰ-ퟆퟋ-ퟻﾠ-ﾾￂ-ￇￊ-ￏￒ-ￗￚ-ￜ"))
                         // [<punctuation>]+
                         | plus(ranges("！…“”‘’—：；，、-〿︰-﹏"))
                         // [<bopomofo>]+
